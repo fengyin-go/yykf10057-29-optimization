@@ -34,6 +34,12 @@ class Store:
     def edit(self, module):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            # 运行期新增的模块（如隔离批次、隔离决定）不在种子数据里，
+            # 首次写入时补一条空记录，否则后续 UPDATE 无处落地。
+            db.execute(
+                "INSERT OR IGNORE INTO modules VALUES (?,?)",
+                (module, json.dumps([])),
+            )
             records = self.read(db, module)
             token = self.active.set((db, module, records))
             try:

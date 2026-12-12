@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.schemas import ActionResult
-from app.services import service_for
+from app.services import isolation, service_for
 
 router = APIRouter(prefix="/api/pipeline", tags=["校验管道"])
 
@@ -147,6 +147,30 @@ def retry_task(
     if task_entry is None:
         return ActionResult(ok=False, message=f"任务 {task_id} 不存在")
 
+    # 隔离批次办理结果与重试入口共用同一份已生效决定：
+    # 已确认隔离时不发放实际租约；结果未定时保留待核。
+    try:
+        isolation_outcome = isolation.retry_outcome(task_ref)
+    except isolation.IsolationError:
+        isolation_outcome = None
+    if isolation_outcome is not None and not isolation_outcome["allows_lease"]:
+        progress_svc.update_pipeline_progress(
+            task_ref,
+            "retry_rejected" if isolation_outcome["result"] == isolation.RETRY_REJECTED
+            else "retry_pending",
+            5,
+            5,
+        )
+        return ActionResult(
+            ok=False,
+            message=isolation_outcome["message"],
+            entry={
+                "retry_result": isolation_outcome["result"],
+                "decision": isolation_outcome.get("decision"),
+                "lease": None,
+            },
+        )
+
     retry_info = retry_svc.assess_retry_viability(task_ref)
     if retry_info.get("exceeded"):
         # 移入隔离队列
@@ -154,6 +178,9 @@ def retry_task(
             task_ref,
             f"重试 {retry_info.get('retry_count')}/{retry_info.get('max_retry')} 超限",
         )
+        if iso.get("entry"):
+            # 隔离状态同步到重试待办
+            isolation.sync_orphan_quarantine(task_ref, iso["entry"])
         progress_svc.update_pipeline_progress(task_ref, "quarantined", 5, 5)
         return ActionResult(
             ok=True,
